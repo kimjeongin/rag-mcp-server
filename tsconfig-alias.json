@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "baseUrl": "./src",
+    "outDir": "./dist",
+    "paths": {
+      "@/*": ["*"],
+      "@/domains/*": ["domains/*"],
+      "@/shared/*": ["shared/*"],
+      "@/app/*": ["app/*"]
+    }
+  }
+}

@@ -1,0 +1,242 @@
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  ListResourcesRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js'
+
+import { SearchHandler } from '../handlers/search.js'
+import { InformationHandler } from '../handlers/information.js'
+import { ServerConfig } from '@/shared/config/config-factory.js'
+import { logger } from '@/shared/logger/index.js'
+
+export class MCPServer {
+  private server: Server
+
+  constructor(
+    private searchHandler: SearchHandler,
+    private informationHandler: InformationHandler,
+    private config: ServerConfig
+  ) {
+    this.server = new Server(
+      {
+        name: 'rag-mcp-server',
+        version: '1.0.0',
+      },
+      {
+        capabilities: {
+          tools: {},
+          resources: {},
+        },
+      }
+    )
+
+    this.setupTools()
+    this.setupResources()
+  }
+
+  private setupTools(): void {
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => {
+      return {
+        tools: [...this.searchHandler.getTools(), ...this.informationHandler.getTools()],
+      }
+    })
+
+    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const { name, arguments: args } = request.params
+
+      try {
+        let result
+        switch (name) {
+          case 'search':
+            result = await this.searchHandler.handleSearch(this.validateAndCastArgs(args, 'search'))
+            break
+          case 'get_vectordb_info':
+            result = await this.informationHandler.handleVectorDBInfo()
+            break
+          default:
+            // Graceful handling of unknown tools instead of crashing the service
+            logger.warn('Unknown tool requested', {
+              toolName: name,
+              availableTools: this.getAvailableToolNames(),
+            })
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      error: 'UnknownTool',
+                      message: `Tool '${name}' is not available`,
+                      availableTools: this.getAvailableToolNames(),
+                      suggestion: 'Available tools: "search" (for document queries) and "get_vectordb_info" (for database status). Use search for finding information in documents, or get_vectordb_info to check system status.',
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+              isError: true,
+            }
+        }
+
+        // Ensure result follows MCP protocol
+        if (result && 'content' in result) {
+          return result
+        } else {
+          // Legacy fallback - wrap non-MCP compliant responses
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(result, null, 2),
+              },
+            ],
+          }
+        }
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        logger.error(
+          'Tool execution failed',
+          error instanceof Error ? error : new Error(String(error)),
+          {
+            toolName: name,
+            arguments: args,
+          }
+        )
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  error: 'ToolExecutionFailed',
+                  message: `Error executing tool ${name}: ${errorMessage}`,
+                  toolName: name,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+          isError: true,
+        }
+      }
+    })
+  }
+  private getAvailableToolNames(): string[] {
+    return [
+      ...this.searchHandler.getTools().map((tool) => tool.name),
+      ...this.informationHandler.getTools().map((tool) => tool.name),
+    ]
+  }
+
+  private setupResources(): void {
+    // Resources functionality not implemented - files managed through vector store metadata
+    this.server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      return {
+        resources: [],
+      }
+    })
+
+    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+      const { uri } = request.params
+
+      // Basic file reading without database dependency
+      if (!uri.startsWith('file://')) {
+        throw new Error('Only file:// URIs are supported')
+      }
+
+      const filePath = uri.replace('file://', '')
+
+      try {
+        const { readFile } = await import('fs/promises')
+        const content = await readFile(filePath, 'utf-8')
+
+        return {
+          contents: [
+            {
+              uri,
+              mimeType: this.getMimeType(filePath.split('.').pop() || ''),
+              text: content,
+            },
+          ],
+        }
+      } catch (error) {
+        throw new Error('File not found')
+      }
+    })
+  }
+
+
+  private getMimeType(fileType: string): string {
+    const mimeTypes: Record<string, string> = {
+      txt: 'text/plain',
+      md: 'text/markdown',
+      json: 'application/json',
+      xml: 'application/xml',
+      html: 'text/html',
+      csv: 'text/csv',
+      pdf: 'application/pdf',
+    }
+    return mimeTypes[fileType.toLowerCase()] || 'text/plain'
+  }
+
+  async start(): Promise<void> {
+    const { TransportFactory } = await import('../transport/transport-factory.js')
+
+    // Validate transport configuration
+    TransportFactory.validateConfig(this.config.mcp)
+
+    logger.info(`🔗 Starting MCP server with ${this.config.mcp.type} transport...`)
+
+    const { transport, context } = await TransportFactory.createTransport(this.config.mcp)
+
+    // Connect MCP server to transport
+    await this.server.connect(transport)
+
+    // Start HTTP server if needed
+    if (context && this.config.mcp.type !== 'stdio') {
+      await TransportFactory.startHTTPServer(context, this.config.mcp)
+    }
+
+    logger.info(`🎯 MCP Server started and ready for ${this.config.mcp.type} connections`, {
+      transport: this.config.mcp.type,
+      port: this.config.mcp.port,
+      host: this.config.mcp.host,
+    })
+  }
+
+  async shutdown(): Promise<void> {
+    logger.info('🔄 Shutting down MCP Server...')
+
+    try {
+      // Close MCP server connection
+      if (this.server && 'close' in this.server && typeof this.server.close === 'function') {
+        await this.server.close()
+        logger.debug('MCP server connection closed')
+      }
+
+      // Additional cleanup logic can be added here
+      logger.info('✅ MCP Server shutdown completed successfully')
+    } catch (error) {
+      logger.error(
+        'Error during MCP server shutdown',
+        error instanceof Error ? error : new Error(String(error))
+      )
+      throw error
+    }
+  }
+
+  private isValidArgs(args: Record<string, unknown> | undefined): args is Record<string, unknown> {
+    return args !== undefined && typeof args === 'object' && args !== null
+  }
+
+  private validateAndCastArgs(args: Record<string, unknown> | undefined, operation: string): any {
+    if (!this.isValidArgs(args)) {
+      throw new Error(`Invalid arguments for ${operation}: args must be an object`)
+    }
+    return args
+  }
+}

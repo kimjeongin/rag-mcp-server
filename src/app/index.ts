@@ -1,0 +1,234 @@
+/**
+ * RAG MCP Server Entry Point
+ * Production multi-transport MCP server with full RAG integration
+ */
+
+import 'dotenv/config'
+import { ConfigFactory } from '@/shared/config/config-factory.js'
+import { logger } from '@/shared/logger/index.js'
+import { MCPServer } from '@/domains/mcp/server/server.js'
+import { SearchHandler } from '@/domains/mcp/handlers/search.js'
+import { InformationHandler } from '@/domains/mcp/handlers/information.js'
+
+/**
+ * Initialize all dependencies and create MCPServer instance
+ */
+async function initializeServices(config: any) {
+  // Initialize RAG Service (replaces individual service initialization)
+  const { RAGService } = await import('@/domains/rag/index.js')
+  const ragService = new RAGService()
+  await ragService.initialize(config)
+
+  logger.info('✅ RAG services initialized via RAGService', {
+    ragReady: ragService.isReady(),
+  })
+
+  // Initialize FileWatcher with RAGService directly
+  const { FileWatcher } = await import('@/domains/filesystem/index.js')
+  const fileWatcher = new FileWatcher(config.documentsDir, ragService)
+
+  // Create a processing queue to limit concurrency
+  const processingQueue: Promise<void>[] = []
+  const MAX_CONCURRENT_PROCESSING = config.maxConcurrentProcessing // Limit concurrent file processing
+
+  // Connect FileWatcher to DocumentProcessor
+  fileWatcher.on('change', async (event) => {
+    // Limit concurrent processing to prevent resource exhaustion
+    if (processingQueue.length >= MAX_CONCURRENT_PROCESSING) {
+      logger.warn('Processing queue full, waiting...', {
+        queueSize: processingQueue.length,
+        maxConcurrent: MAX_CONCURRENT_PROCESSING,
+      })
+      // Wait for at least one to complete
+      await Promise.race(processingQueue)
+    }
+
+    const processingPromise = (async () => {
+      try {
+        if (event.type === 'added' || event.type === 'changed') {
+          logger.info('File change detected, processing', {
+            type: event.type,
+            path: event.path,
+            fileName: event.metadata?.name,
+          })
+          await ragService.addDocuments([event.path])
+        } else if (event.type === 'deleted') {
+          logger.info('File deletion detected, removing from VectorStore', {
+            path: event.path,
+          })
+          await ragService.removeDocument(event.path)
+        }
+      } catch (error) {
+        logger.error(
+          'Failed to process file change event',
+          error instanceof Error ? error : new Error(String(error)),
+          {
+            eventType: event.type,
+            filePath: event.path,
+          }
+        )
+      }
+    })()
+
+    // Add to queue and clean up completed promises
+    processingQueue.push(processingPromise)
+    processingPromise.finally(() => {
+      const index = processingQueue.indexOf(processingPromise)
+      if (index > -1) {
+        processingQueue.splice(index, 1)
+      }
+    })
+  })
+
+  // Start file watching with background synchronization (non-blocking)
+  logger.info('🧠 Starting FileWatcher with background directory synchronization...', {
+    documentsDir: config.documentsDir,
+    smartSyncEnabled: true,
+  })
+
+  const startTime = Date.now()
+  // Start FileWatcher in the background without blocking MCP server startup
+  fileWatcher.start()
+    .then(() => {
+      const duration = Date.now() - startTime
+      logger.info('✅ FileWatcher background sync completed', {
+        durationMs: duration,
+        documentsDir: config.documentsDir,
+      })
+    })
+    .catch((error) => {
+      const duration = Date.now() - startTime
+      logger.error(
+        '⚠️ FileWatcher background sync failed, but server continues',
+        error instanceof Error ? error : new Error(String(error)),
+        {
+          durationMs: duration,
+          documentsDir: config.documentsDir,
+        }
+      )
+      // Continue operations even if file watcher sync fails
+    })
+
+  logger.info('🚀 FileWatcher started, directory sync running in background')
+
+  // Initialize MCP handlers using RAGService directly
+  const searchHandler = new SearchHandler(ragService)
+  const informationHandler = new InformationHandler(ragService)
+
+  // Create MCP Server
+  const mcpServer = new MCPServer(searchHandler, informationHandler, config)
+
+  // Store fileWatcher globally for cleanup
+  ;(globalThis as any).fileWatcher = fileWatcher
+
+  return mcpServer
+}
+
+async function main(): Promise<void> {
+  let mcpServer: MCPServer | null = null
+
+  try {
+    const config = ConfigFactory.getCurrentConfig()
+
+    logger.info('🎯 Starting Production RAG MCP Server', {
+      version: '1.0.0',
+      transport: config.mcp.type,
+      port: config.mcp.port,
+      host: config.mcp.host,
+      nodeVersion: process.version,
+      pid: process.pid,
+    })
+
+    // Initialize all services and create MCP server
+    logger.info('🔧 Initializing RAG services and MCP server...')
+    mcpServer = await initializeServices(config)
+
+    // Setup graceful shutdown
+    const gracefulShutdown = async (signal: string) => {
+      logger.info(`Received ${signal}, starting graceful shutdown...`)
+
+      if (mcpServer) {
+        try {
+          // Stop FileWatcher first
+          const fileWatcher = (globalThis as any).fileWatcher
+          if (fileWatcher) {
+            logger.info('Stopping FileWatcher...')
+            await fileWatcher.stop()
+          }
+
+          await mcpServer.shutdown()
+          logger.info('MCP server shutdown completed')
+        } catch (error) {
+          logger.error(
+            'Error during MCP server shutdown',
+            error instanceof Error ? error : new Error(String(error))
+          )
+        }
+      }
+
+      // Graceful shutdown completed
+
+      process.exit(0)
+    }
+
+    // Register signal handlers
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'))
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'))
+
+    // Handle uncaught exceptions and rejections
+    process.on('uncaughtException', (error) => {
+      logger.fatal('Uncaught exception', error)
+      gracefulShutdown('UNCAUGHT_EXCEPTION')
+    })
+
+    process.on('unhandledRejection', (reason) => {
+      logger.fatal(
+        'Unhandled promise rejection',
+        reason instanceof Error ? reason : new Error(String(reason))
+      )
+      gracefulShutdown('UNHANDLED_REJECTION')
+    })
+
+    // Start the MCP server
+    logger.info('🚀 Starting RAG MCP Server...')
+    await mcpServer.start()
+
+    logger.info('✅ Production RAG MCP Server started successfully', {
+      transport: config.mcp.type,
+      port: config.mcp.port,
+      host: config.mcp.host,
+      message: 'Server ready with full RAG capabilities and multi-transport support',
+    })
+  } catch (error) {
+    logger.fatal(
+      'Failed to start RAG MCP Server',
+      error instanceof Error ? error : new Error(String(error))
+    )
+
+    if (mcpServer) {
+      try {
+        await mcpServer.shutdown()
+      } catch (shutdownError) {
+        logger.error(
+          'Error during emergency shutdown',
+          shutdownError instanceof Error ? shutdownError : new Error(String(shutdownError))
+        )
+      }
+    }
+
+    // Error handling completed
+
+    process.exit(1)
+  }
+}
+
+// Export for testing purposes
+export { main }
+
+// Run if this file is executed directly
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((error) => {
+    logger.error('Fatal error:', error instanceof Error ? error : new Error(String(error)))
+    process.exit(1)
+  })
+}
